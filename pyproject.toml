@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fare-drive"
+version = "0.1.0"
+description = "CLI-based drive hosting pipeline with client/server modes"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+fare-drive = "fare_drive.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

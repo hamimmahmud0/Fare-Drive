@@ -1,0 +1,2 @@
+[console_scripts]
+fare-drive = fare_drive.cli:main
