@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import curses
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -24,35 +26,45 @@ def add_parser(parser: argparse.ArgumentParser) -> None:
     subparsers = parser.add_subparsers(dest="server_command", required=True)
 
     init_parser = subparsers.add_parser("init", help="Initialize server storage")
-    init_parser.add_argument("--root", required=True)
-    init_parser.add_argument("--username", required=True)
-    init_parser.add_argument("--password", required=True)
-    init_parser.add_argument("--storage-limit-gb", type=float, default=10.0)
+    init_parser.add_argument("--root")
+    init_parser.add_argument("--username")
+    init_parser.add_argument("--password")
+    init_parser.add_argument("--storage-limit-gb", type=float)
     init_parser.set_defaults(handler=handle_init)
 
     run_parser = subparsers.add_parser("run", help="Run server")
-    run_parser.add_argument("--root", required=True)
-    run_parser.add_argument("--host", default="0.0.0.0")
-    run_parser.add_argument("--port", type=int, default=8765)
-    run_parser.add_argument("--public-url", default="")
-    run_parser.add_argument("--cloudflared-token-env", default="CLOUDFLARE_TOKEN")
+    run_parser.add_argument("--root")
+    run_parser.add_argument("--host")
+    run_parser.add_argument("--port", type=int)
+    run_parser.add_argument("--public-url")
+    run_parser.add_argument("--local-url")
+    run_parser.add_argument("--cloudflared-bin")
+    run_parser.add_argument("--cloudflared-token-env")
+    run_parser.add_argument("--wait-seconds", type=int)
+    run_parser.add_argument("--no-start-tunnel", action="store_true")
     run_parser.set_defaults(handler=handle_run)
 
     tunnel_parser = subparsers.add_parser("start-tunnel", help="Start cloudflared tunnel")
-    tunnel_parser.add_argument("--root", required=True)
-    tunnel_parser.add_argument("--target-url", required=True)
-    tunnel_parser.add_argument("--cloudflared-bin", default="cloudflared")
-    tunnel_parser.add_argument("--token-env", default="CLOUDFLARE_TOKEN")
+    tunnel_parser.add_argument("--root")
+    tunnel_parser.add_argument("--local-url")
+    tunnel_parser.add_argument("--public-url")
+    tunnel_parser.add_argument("--cloudflared-bin")
+    tunnel_parser.add_argument("--token-env")
+    tunnel_parser.add_argument("--wait-seconds", type=int)
     tunnel_parser.set_defaults(handler=handle_start_tunnel)
 
     status_parser = subparsers.add_parser("status", help="Inspect server status")
-    status_parser.add_argument("--root", required=True)
+    status_parser.add_argument("--root")
     status_parser.set_defaults(handler=handle_status)
 
+    top_parser = subparsers.add_parser("faretop", help="Terminal monitoring UI for the server")
+    top_parser.add_argument("--root")
+    top_parser.set_defaults(handler=handle_faretop)
+
     token_parser = subparsers.add_parser("issue-access-token", help="Create endpoint access token")
-    token_parser.add_argument("--root", required=True)
-    token_parser.add_argument("--endpoint", required=True)
-    token_parser.add_argument("--expires-in", type=int, default=3600)
+    token_parser.add_argument("--root")
+    token_parser.add_argument("--endpoint")
+    token_parser.add_argument("--expires-in", type=int)
     token_parser.set_defaults(handler=handle_issue_access_token)
 
 
@@ -77,6 +89,10 @@ class ServerPaths:
         return self.meta / "runtime.json"
 
     @property
+    def tunnel_log(self) -> Path:
+        return self.meta / "cloudflared.log"
+
+    @property
     def data(self) -> Path:
         return self.root / "data"
 
@@ -86,6 +102,7 @@ class ServerPaths:
 
 
 def handle_init(args: argparse.Namespace) -> None:
+    _apply_server_env_defaults(args)
     paths = ServerPaths(Path(args.root).expanduser().resolve())
     paths.meta.mkdir(parents=True, exist_ok=True)
     paths.data.mkdir(parents=True, exist_ok=True)
@@ -105,10 +122,16 @@ def handle_init(args: argparse.Namespace) -> None:
 
 
 def handle_run(args: argparse.Namespace) -> None:
+    _apply_server_env_defaults(args)
     paths = ServerPaths(Path(args.root).expanduser().resolve())
     config = _load_json(paths.config)
     runtime = _load_json(paths.state, {})
+    tunnel_process: subprocess.Popen[str] | None = None
     public_url = args.public_url or runtime.get("public_url", "")
+    if not args.no_start_tunnel:
+        tunnel_result = _start_cloudflared(paths, args, allow_missing_local_url=True, raise_on_failure=False)
+        if tunnel_result is not None:
+            tunnel_process, public_url = tunnel_result
 
     server = FareDriveHTTPServer((args.host, args.port), FareDriveHandler)
     server.paths = paths
@@ -123,53 +146,96 @@ def handle_run(args: argparse.Namespace) -> None:
         "started_at": time.time(),
         "connected_clients": set(),
     }
-    runtime["uptime_started_at"] = server.metrics["started_at"]
-    _save_json(paths.state, runtime)
-    print(f"Serving Fare Drive on http://{args.host}:{args.port}")
+    latest_state = _load_json(paths.state, {})
+    latest_state["uptime_started_at"] = server.metrics["started_at"]
+    _save_json(paths.state, latest_state)
+    if public_url:
+        print(f"Serving Fare Drive on http://{args.host}:{args.port} with public URL {public_url}")
+    else:
+        print(f"Serving Fare Drive on http://{args.host}:{args.port}")
     try:
         server.serve_forever()
     finally:
-        _save_json(paths.state, {**runtime, "uptime_started_at": None})
+        if tunnel_process is not None and tunnel_process.poll() is None:
+            tunnel_process.terminate()
+        latest_state = _load_json(paths.state, {})
+        if tunnel_process is not None:
+            latest_state["cloudflared_pid"] = None
+        latest_state["uptime_started_at"] = None
+        _save_json(paths.state, latest_state)
 
 
 def handle_start_tunnel(args: argparse.Namespace) -> None:
+    _apply_server_env_defaults(args)
     paths = ServerPaths(Path(args.root).expanduser().resolve())
-    _load_env_file(Path.cwd() / ".env")
-    token = os.environ.get(args.token_env, "") or os.environ.get("TUNNEL_API_TOKEN", "")
-    if not token:
-        raise SystemExit(f"Missing environment variable {args.token_env}")
-    command = [args.cloudflared_bin, "tunnel", "--no-autoupdate", "run", "--token", token]
-    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    state = _load_json(paths.state, {})
-    state["cloudflared_pid"] = process.pid
-    state["public_url"] = args.target_url
-    _save_json(paths.state, state)
-    print(f"Started cloudflared with pid {process.pid}")
+    result = _start_cloudflared(paths, args)
+    if result is None:
+        raise SystemExit("Unable to start cloudflared without a local URL")
+    process, public_url = result
+    if public_url:
+        print(f"Started cloudflared with pid {process.pid} at {public_url}")
+    else:
+        print(f"Started cloudflared with pid {process.pid}")
 
 
 def handle_status(args: argparse.Namespace) -> None:
+    _apply_server_env_defaults(args)
     paths = ServerPaths(Path(args.root).expanduser().resolve())
-    config = _load_json(paths.config)
-    state = _load_json(paths.state, {})
-    usage = _dir_size(paths.data)
-    payload = {
-        "root": str(paths.root),
-        "storage_used_bytes": usage,
-        "storage_limit_bytes": config["storage_limit_bytes"],
-        "storage_used_human": human_bytes(usage),
-        "storage_limit_human": human_bytes(config["storage_limit_bytes"]),
-        "public_url": state.get("public_url", ""),
-        "cloudflared_pid": state.get("cloudflared_pid"),
-        "uptime_started_at": state.get("uptime_started_at"),
-    }
-    print(json.dumps(payload, indent=2))
+    print(json.dumps(_server_status_payload(paths), indent=2))
+
+
+def handle_faretop(args: argparse.Namespace) -> None:
+    _apply_server_env_defaults(args)
+    paths = ServerPaths(Path(args.root).expanduser().resolve())
+
+    def draw(screen: curses.window) -> None:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        screen.nodelay(True)
+        while True:
+            payload = _server_status_payload(paths)
+            uptime_started_at = payload.get("uptime_started_at")
+            uptime_seconds = int(time.time() - uptime_started_at) if uptime_started_at else 0
+            lines = [
+                "Faretop Server",
+                f"Drive root: {payload['root']}",
+                f"Drive status: {'online' if uptime_started_at else 'idle'}",
+                f"Storage: {payload['storage_used_human']} / {payload['storage_limit_human']}",
+                f"Trash size: {payload['trash_used_human']}",
+                f"Trash items: {payload['trash_items']}",
+                f"Public URL: {payload.get('public_url') or 'not set'}",
+                f"Cloudflared PID: {payload.get('cloudflared_pid') or 'not running'}",
+                f"Uptime: {uptime_seconds}s",
+                "",
+                "Press q to quit.",
+            ]
+            screen.erase()
+            for row, line in enumerate(lines):
+                try:
+                    screen.addstr(row, 0, line)
+                except curses.error:
+                    continue
+            screen.refresh()
+            key = screen.getch()
+            if key in (ord("q"), ord("Q")):
+                break
+            time.sleep(1)
+
+    curses.wrapper(draw)
 
 
 def handle_issue_access_token(args: argparse.Namespace) -> None:
+    _apply_server_env_defaults(args)
     paths = ServerPaths(Path(args.root).expanduser().resolve())
     config = _load_json(paths.config)
+    runtime = _load_json(paths.state, {})
+    endpoint = args.endpoint.rstrip("/") if args.endpoint else runtime.get("public_url", "").rstrip("/")
+    if not endpoint:
+        raise SystemExit("No endpoint provided and no public_url is stored in runtime state")
     payload = {
-        "endpoint": args.endpoint.rstrip("/"),
+        "endpoint": endpoint,
         "exp": int(time.time()) + args.expires_in,
         "type": "endpoint",
     }
@@ -507,6 +573,27 @@ def _save_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def _server_status_payload(paths: ServerPaths) -> dict:
+    config = _load_json(paths.config)
+    state = _load_json(paths.state, {})
+    usage = _dir_size(paths.data)
+    trash_usage = _dir_size(paths.trash)
+    trash_items = sum(1 for path in paths.trash.rglob("*") if path.is_file()) if paths.trash.exists() else 0
+    return {
+        "root": str(paths.root),
+        "storage_used_bytes": usage,
+        "storage_limit_bytes": config["storage_limit_bytes"],
+        "storage_used_human": human_bytes(usage),
+        "storage_limit_human": human_bytes(config["storage_limit_bytes"]),
+        "trash_used_bytes": trash_usage,
+        "trash_used_human": human_bytes(trash_usage),
+        "trash_items": trash_items,
+        "public_url": state.get("public_url", ""),
+        "cloudflared_pid": state.get("cloudflared_pid"),
+        "uptime_started_at": state.get("uptime_started_at"),
+    }
+
+
 def _load_env_file(path: Path) -> None:
     if not path.exists():
         return
@@ -518,3 +605,122 @@ def _load_env_file(path: Path) -> None:
         key = key.strip()
         value = value.strip().strip('"').strip("'")
         os.environ.setdefault(key, value)
+
+
+def _apply_server_env_defaults(args: argparse.Namespace) -> None:
+    _load_env_file(Path.cwd() / ".env")
+    args.root = _env_value(args.root, "FARE_DRIVE_SERVER_ROOT")
+    args.username = _env_value(getattr(args, "username", None), "FARE_DRIVE_SERVER_USERNAME")
+    args.password = _env_value(getattr(args, "password", None), "FARE_DRIVE_SERVER_PASSWORD")
+    args.storage_limit_gb = _env_number(getattr(args, "storage_limit_gb", None), "FARE_DRIVE_SERVER_STORAGE_LIMIT_GB", 10.0)
+    args.host = _env_value(getattr(args, "host", None), "FARE_DRIVE_SERVER_HOST", "0.0.0.0")
+    args.port = _env_int(getattr(args, "port", None), "FARE_DRIVE_SERVER_PORT", 8765)
+    args.public_url = _env_value(getattr(args, "public_url", None), "FARE_DRIVE_SERVER_PUBLIC_URL", "")
+    args.local_url = _env_value(getattr(args, "local_url", None), "FARE_DRIVE_SERVER_LOCAL_URL", "")
+    if not args.local_url and args.host and args.port:
+        args.local_url = f"http://{args.host}:{args.port}"
+    args.cloudflared_bin = _env_value(getattr(args, "cloudflared_bin", None), "FARE_DRIVE_CLOUDFLARED_BIN", "cloudflared")
+    args.token_env = _env_value(getattr(args, "token_env", None), "FARE_DRIVE_TUNNEL_TOKEN_ENV", "CLOUDFLARE_TOKEN")
+    args.cloudflared_token_env = _env_value(
+        getattr(args, "cloudflared_token_env", None),
+        "FARE_DRIVE_TUNNEL_TOKEN_ENV",
+        "CLOUDFLARE_TOKEN",
+    )
+    args.wait_seconds = _env_int(getattr(args, "wait_seconds", None), "FARE_DRIVE_CLOUDFLARED_WAIT_SECONDS", 15)
+    args.no_start_tunnel = bool(getattr(args, "no_start_tunnel", False))
+    args.endpoint = _env_value(getattr(args, "endpoint", None), "FARE_DRIVE_SERVER_PUBLIC_URL", "")
+    args.expires_in = _env_int(getattr(args, "expires_in", None), "FARE_DRIVE_ACCESS_TOKEN_EXPIRES_IN", 3600)
+    _require_server_args(args)
+
+
+def _require_server_args(args: argparse.Namespace) -> None:
+    command = getattr(args, "server_command", "")
+    requirements = {
+        "init": ["root", "username", "password"],
+        "run": ["root"],
+        "start-tunnel": ["root", "local_url"],
+        "status": ["root"],
+        "faretop": ["root"],
+        "issue-access-token": ["root"],
+    }
+    missing = [name for name in requirements.get(command, []) if not getattr(args, name, None)]
+    if missing:
+        raise SystemExit(f"Missing required server settings: {', '.join(missing)}")
+
+
+def _env_value(cli_value: object, env_name: str, default: str | None = None) -> str:
+    if cli_value not in (None, ""):
+        return str(cli_value)
+    env_value = os.environ.get(env_name)
+    if env_value not in (None, ""):
+        return env_value
+    return "" if default is None else default
+
+
+def _env_int(cli_value: object, env_name: str, default: int) -> int:
+    if cli_value not in (None, ""):
+        return int(cli_value)
+    env_value = os.environ.get(env_name)
+    if env_value not in (None, ""):
+        return int(env_value)
+    return default
+
+
+def _env_number(cli_value: object, env_name: str, default: float) -> float:
+    if cli_value not in (None, ""):
+        return float(cli_value)
+    env_value = os.environ.get(env_name)
+    if env_value not in (None, ""):
+        return float(env_value)
+    return default
+
+
+def _wait_for_cloudflare_url(log_path: Path, wait_seconds: int) -> str:
+    deadline = time.time() + max(wait_seconds, 0)
+    while time.time() <= deadline:
+        if log_path.exists():
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+            urls = [match.rstrip(".,)") for match in re.findall(r"https://\S+", text)]
+            for url in urls:
+                if "trycloudflare.com" in url:
+                    return url
+            for url in urls:
+                if "cloudflare.com" not in url:
+                    return url
+        time.sleep(0.5)
+    return ""
+
+
+def _start_cloudflared(
+    paths: ServerPaths,
+    args: argparse.Namespace,
+    *,
+    allow_missing_local_url: bool = False,
+    raise_on_failure: bool = True,
+) -> tuple[subprocess.Popen[str], str] | None:
+    token_env_name = args.cloudflared_token_env or args.token_env
+    token = os.environ.get(token_env_name, "") or os.environ.get("TUNNEL_API_TOKEN", "")
+    local_url = args.local_url or f"http://{args.host}:{args.port}"
+    if not token and not local_url:
+        if allow_missing_local_url:
+            return None
+        raise SystemExit("Missing local URL for quick tunnel startup")
+    use_named_tunnel = bool(token and args.public_url)
+    if use_named_tunnel:
+        command = [args.cloudflared_bin, "tunnel", "--no-autoupdate", "run", "--token", token]
+    else:
+        command = [args.cloudflared_bin, "tunnel", "--no-autoupdate", "--url", local_url]
+    log_handle = paths.tunnel_log.open("w", encoding="utf-8")
+    try:
+        process = subprocess.Popen(command, stdout=log_handle, stderr=subprocess.STDOUT, text=True)
+    except FileNotFoundError:
+        log_handle.close()
+        if raise_on_failure:
+            raise SystemExit(f"cloudflared binary not found: {args.cloudflared_bin}") from None
+        return None
+    public_url = args.public_url or _wait_for_cloudflare_url(paths.tunnel_log, args.wait_seconds)
+    state = _load_json(paths.state, {})
+    state["cloudflared_pid"] = process.pid
+    state["public_url"] = public_url
+    _save_json(paths.state, state)
+    return process, public_url

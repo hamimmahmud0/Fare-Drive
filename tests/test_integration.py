@@ -133,6 +133,7 @@ class FareDriveIntegrationTest(unittest.TestCase):
 
         server_status = run_cli("server", "status", "--root", str(self.server_root), env=self.env)
         self.assertIn('"storage_limit_bytes"', server_status.stdout)
+        self.assertIn('"trash_used_bytes"', server_status.stdout)
 
         put_file = run_cli(
             "client",
@@ -251,19 +252,24 @@ class FareDriveIntegrationTest(unittest.TestCase):
         self.assertIn("Storage limit exceeded", limit_test.stderr)
 
         fake_cloudflared = self.root / "fake-cloudflared.sh"
-        fake_cloudflared.write_text("#!/usr/bin/env bash\nsleep 30\n", encoding="utf-8")
+        fake_cloudflared.write_text(
+            "#!/usr/bin/env bash\n"
+            "echo 'Quick Tunnel created at https://example.trycloudflare.com'\n"
+            "sleep 30\n",
+            encoding="utf-8",
+        )
         fake_cloudflared.chmod(0o755)
         env_file = REPO_ROOT / ".env"
         original_env = env_file.read_text(encoding="utf-8") if env_file.exists() else None
         try:
-            env_file.write_text('TUNNEL_API_TOKEN=\"test-token\"\n', encoding="utf-8")
+            env_file.write_text("", encoding="utf-8")
             tunnel = run_cli(
                 "server",
                 "start-tunnel",
                 "--root",
                 str(self.server_root),
-                "--target-url",
-                "https://example.trycloudflare.com",
+                "--local-url",
+                self.endpoint,
                 "--cloudflared-bin",
                 str(fake_cloudflared),
                 env=self.env,
@@ -272,6 +278,209 @@ class FareDriveIntegrationTest(unittest.TestCase):
             state = json.loads((self.server_root / ".fare-drive" / "runtime.json").read_text(encoding="utf-8"))
             self.assertEqual(state["public_url"], "https://example.trycloudflare.com")
             self.assertIsInstance(state["cloudflared_pid"], int)
+            os.kill(state["cloudflared_pid"], signal.SIGTERM)
+        finally:
+            if original_env is None:
+                env_file.unlink(missing_ok=True)
+            else:
+                env_file.write_text(original_env, encoding="utf-8")
+
+    def test_run_starts_tunnel_automatically(self) -> None:
+        env_file = REPO_ROOT / ".env"
+        original_env = env_file.read_text(encoding="utf-8") if env_file.exists() else None
+        fake_cloudflared = self.root / "run-fake-cloudflared.sh"
+        auto_root = self.root / "auto-run-server"
+        fake_cloudflared.write_text(
+            "#!/usr/bin/env bash\n"
+            "echo 'Quick Tunnel created at https://run.example.trycloudflare.com'\n"
+            "sleep 30\n",
+            encoding="utf-8",
+        )
+        fake_cloudflared.chmod(0o755)
+        run_port = self.port + 10
+        server_process = None
+        try:
+            run_cli(
+                "server",
+                "init",
+                "--root",
+                str(auto_root),
+                "--username",
+                "auto-demo",
+                "--password",
+                "auto-pass",
+                "--storage-limit-gb",
+                "0.001",
+                env=self.env,
+            )
+            env_file.write_text(
+                "\n".join(
+                    [
+                        f"FARE_DRIVE_SERVER_ROOT={auto_root}",
+                        "FARE_DRIVE_SERVER_HOST=127.0.0.1",
+                        f"FARE_DRIVE_SERVER_PORT={run_port}",
+                        f"FARE_DRIVE_SERVER_LOCAL_URL=http://127.0.0.1:{run_port}",
+                        f"FARE_DRIVE_CLOUDFLARED_BIN={fake_cloudflared}",
+                        "FARE_DRIVE_CLOUDFLARED_WAIT_SECONDS=2",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            server_process = subprocess.Popen(
+                [PYTHON, "-m", "fare_drive.cli", "server", "run"],
+                cwd=REPO_ROOT,
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            wait_for_port("127.0.0.1", run_port)
+            time.sleep(2.5)
+            state = json.loads((auto_root / ".fare-drive" / "runtime.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["public_url"], "https://run.example.trycloudflare.com")
+            self.assertIsInstance(state["cloudflared_pid"], int)
+        finally:
+            if server_process is not None:
+                server_process.send_signal(signal.SIGINT)
+                try:
+                    server_process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server_process.kill()
+                if server_process.stdout is not None:
+                    server_process.stdout.close()
+                if server_process.stderr is not None:
+                    server_process.stderr.close()
+            if original_env is None:
+                env_file.unlink(missing_ok=True)
+            else:
+                env_file.write_text(original_env, encoding="utf-8")
+
+    def test_run_prefers_public_url_assignment_when_token_exists(self) -> None:
+        env_file = REPO_ROOT / ".env"
+        original_env = env_file.read_text(encoding="utf-8") if env_file.exists() else None
+        fake_cloudflared = self.root / "run-prefers-quick-tunnel.sh"
+        auto_root = self.root / "auto-run-server-with-token"
+        fake_cloudflared.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf '%s\\n' \"$*\" > \"$0.args\"\n"
+            "echo 'Quick Tunnel created at https://token-but-public.example.trycloudflare.com'\n"
+            "sleep 30\n",
+            encoding="utf-8",
+        )
+        fake_cloudflared.chmod(0o755)
+        run_port = self.port + 20
+        server_process = None
+        try:
+            run_cli(
+                "server",
+                "init",
+                "--root",
+                str(auto_root),
+                "--username",
+                "auto-demo",
+                "--password",
+                "auto-pass",
+                "--storage-limit-gb",
+                "0.001",
+                env=self.env,
+            )
+            env_file.write_text(
+                "\n".join(
+                    [
+                        f"FARE_DRIVE_SERVER_ROOT={auto_root}",
+                        "FARE_DRIVE_SERVER_HOST=127.0.0.1",
+                        f"FARE_DRIVE_SERVER_PORT={run_port}",
+                        f"FARE_DRIVE_CLOUDFLARED_BIN={fake_cloudflared}",
+                        "FARE_DRIVE_CLOUDFLARED_WAIT_SECONDS=2",
+                        "TUNNEL_API_TOKEN=test-token",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            server_process = subprocess.Popen(
+                [PYTHON, "-m", "fare_drive.cli", "server", "run"],
+                cwd=REPO_ROOT,
+                env=self.env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            wait_for_port("127.0.0.1", run_port)
+            time.sleep(2.5)
+            state = json.loads((auto_root / ".fare-drive" / "runtime.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["public_url"], "https://token-but-public.example.trycloudflare.com")
+            invoked_args = Path(f"{fake_cloudflared}.args").read_text(encoding="utf-8")
+            self.assertIn("--url", invoked_args)
+            self.assertNotIn("--token", invoked_args)
+        finally:
+            if server_process is not None:
+                server_process.send_signal(signal.SIGINT)
+                try:
+                    server_process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server_process.kill()
+                if server_process.stdout is not None:
+                    server_process.stdout.close()
+                if server_process.stderr is not None:
+                    server_process.stderr.close()
+            if original_env is None:
+                env_file.unlink(missing_ok=True)
+            else:
+                env_file.write_text(original_env, encoding="utf-8")
+
+    def test_server_env_integration(self) -> None:
+        env_file = REPO_ROOT / ".env"
+        original_env = env_file.read_text(encoding="utf-8") if env_file.exists() else None
+        env_server_root = self.root / "env-server"
+        fake_cloudflared = self.root / "env-fake-cloudflared.sh"
+        fake_cloudflared.write_text(
+            "#!/usr/bin/env bash\n"
+            "echo 'Quick Tunnel created at https://env.example.trycloudflare.com'\n"
+            "sleep 30\n",
+            encoding="utf-8",
+        )
+        fake_cloudflared.chmod(0o755)
+        try:
+            env_file.write_text(
+                "\n".join(
+                    [
+                        f"FARE_DRIVE_SERVER_ROOT={env_server_root}",
+                        "FARE_DRIVE_SERVER_USERNAME=env-demo",
+                        "FARE_DRIVE_SERVER_PASSWORD=env-pass",
+                        "FARE_DRIVE_SERVER_STORAGE_LIMIT_GB=0.002",
+                        "FARE_DRIVE_SERVER_HOST=127.0.0.1",
+                        f"FARE_DRIVE_SERVER_PORT={self.port + 1}",
+                        f"FARE_DRIVE_SERVER_LOCAL_URL=http://127.0.0.1:{self.port + 1}",
+                        f"FARE_DRIVE_CLOUDFLARED_BIN={fake_cloudflared}",
+                        "FARE_DRIVE_CLOUDFLARED_WAIT_SECONDS=2",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            clean_env = self.env.copy()
+            for key in list(clean_env):
+                if key.startswith("FARE_DRIVE_") or key in {"TUNNEL_API_TOKEN", "CLOUDFLARE_TOKEN"}:
+                    clean_env.pop(key, None)
+
+            init = run_cli("server", "init", env=clean_env)
+            self.assertIn("Initialized Fare Drive server", init.stdout)
+            self.assertTrue((env_server_root / ".fare-drive" / "server.json").exists())
+
+            status = run_cli("server", "status", env=clean_env)
+            self.assertIn(str(env_server_root), status.stdout)
+
+            tunnel = run_cli("server", "start-tunnel", env=clean_env)
+            self.assertIn("https://env.example.trycloudflare.com", tunnel.stdout)
+
+            state = json.loads((env_server_root / ".fare-drive" / "runtime.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["public_url"], "https://env.example.trycloudflare.com")
+
+            token = run_cli("server", "issue-access-token", env=clean_env).stdout.strip()
+            self.assertTrue(token)
             os.kill(state["cloudflared_pid"], signal.SIGTERM)
         finally:
             if original_env is None:
@@ -295,6 +504,24 @@ class FareDriveIntegrationTest(unittest.TestCase):
             self.skipTest("script command is unavailable")
         completed = subprocess.run(
             ["script", "-qec", f"bash -lc \"printf q | {PYTHON} -m fare_drive.cli client faretop\"", "/dev/null"],
+            cwd=REPO_ROOT,
+            env=self.env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_server_faretop_smoke(self) -> None:
+        if shutil.which("script") is None:
+            self.skipTest("script command is unavailable")
+        completed = subprocess.run(
+            [
+                "script",
+                "-qec",
+                f"bash -lc \"printf q | {PYTHON} -m fare_drive.cli server faretop --root {self.server_root}\"",
+                "/dev/null",
+            ],
             cwd=REPO_ROOT,
             env=self.env,
             text=True,

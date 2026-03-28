@@ -33,16 +33,16 @@ Fare Drive is a Python CLI for turning one machine into a personal file host and
 
 ## Installation
 
-This repo is set up to run well from the local Conda environment `fare-drive`.
+This repo is set up to run well from a Python 3.12+ environment. If you are using Conda, activate your `fare-drive` environment first.
 
 ```bash
-/home/hamim-mahmud/miniconda3/bin/conda run -n fare-drive python -m pip install -e .
+python -m pip install -e .
 ```
 
 You can also invoke the CLI directly through the module:
 
 ```bash
-/home/hamim-mahmud/miniconda3/bin/conda run -n fare-drive python -m fare_drive.cli --help
+python -m fare_drive.cli --help
 ```
 
 ## Quick Start
@@ -50,8 +50,7 @@ You can also invoke the CLI directly through the module:
 ### 1. Initialize server storage
 
 ```bash
-/home/hamim-mahmud/miniconda3/bin/conda run -n fare-drive \
-  fare-drive server init \
+fare-drive server init \
   --root /tmp/fare-drive-server \
   --username demo \
   --password demo-pass \
@@ -69,8 +68,7 @@ This creates:
 ### 2. Run the server
 
 ```bash
-/home/hamim-mahmud/miniconda3/bin/conda run -n fare-drive \
-  fare-drive server run \
+fare-drive server run \
   --root /tmp/fare-drive-server \
   --host 127.0.0.1 \
   --port 8876 \
@@ -80,8 +78,7 @@ This creates:
 ### 3. Log in from a client
 
 ```bash
-/home/hamim-mahmud/miniconda3/bin/conda run -n fare-drive \
-  fare-drive client login \
+fare-drive client login \
   --endpoint http://127.0.0.1:8876 \
   --username demo \
   --password demo-pass
@@ -90,15 +87,13 @@ This creates:
 ### 4. Upload a file
 
 ```bash
-/home/hamim-mahmud/miniconda3/bin/conda run -n fare-drive \
-  fare-drive client put ./my-file.txt --remote-path docs/my-file.txt
+fare-drive client put ./my-file.txt --remote-path docs/my-file.txt
 ```
 
 ### 5. Download it back
 
 ```bash
-/home/hamim-mahmud/miniconda3/bin/conda run -n fare-drive \
-  fare-drive client get docs/my-file.txt --output ./downloads
+fare-drive client get docs/my-file.txt --output ./downloads
 ```
 
 ## Server Commands
@@ -119,6 +114,18 @@ Run the API server.
 fare-drive server run --root <PATH> [--host 0.0.0.0] [--port 8765] [--public-url https://your-url]
 ```
 
+By default, `server run` now also tries to start `cloudflared` automatically. It uses:
+
+- `FARE_DRIVE_SERVER_LOCAL_URL` or `http://<host>:<port>` for quick tunnels
+- the returned Cloudflare public URL to populate server runtime state automatically
+- `TUNNEL_API_TOKEN` or `CLOUDFLARE_TOKEN` for named tunnel auth only when you also provide `FARE_DRIVE_SERVER_PUBLIC_URL` or `--public-url`
+
+If you want the HTTP server without starting Cloudflare, use:
+
+```bash
+fare-drive server run --root <PATH> --no-start-tunnel
+```
+
 ### `server status`
 
 Print local server metadata.
@@ -127,22 +134,44 @@ Print local server metadata.
 fare-drive server status --root <PATH>
 ```
 
+### `server faretop`
+
+Open a server-side terminal dashboard directly on the host machine.
+
+```bash
+fare-drive server faretop --root <PATH>
+```
+
+It shows:
+
+- drive root
+- drive status
+- storage usage
+- trash size and trash item count
+- public URL
+- cloudflared pid
+- uptime
+
+Press `q` to exit.
+
 ### `server issue-access-token`
 
 Create a signed endpoint token for client login without a password.
 
 ```bash
-fare-drive server issue-access-token --root <PATH> --endpoint <PUBLIC_URL> [--expires-in 3600]
+fare-drive server issue-access-token --root <PATH> [--endpoint <PUBLIC_URL>] [--expires-in 3600]
 ```
+
+If `--endpoint` is omitted, Fare Drive will use the `public_url` stored in the server runtime state.
 
 ### `server start-tunnel`
 
-Start `cloudflared tunnel run --token ...` in the background and persist the pid and advertised public URL.
+Start `cloudflared` in the background and persist the pid plus the public URL that Cloudflare exposes.
 
 ```bash
 fare-drive server start-tunnel \
   --root <PATH> \
-  --target-url https://your-public-url \
+  --local-url http://127.0.0.1:8765 \
   [--cloudflared-bin cloudflared] \
   [--token-env TUNNEL_API_TOKEN]
 ```
@@ -152,6 +181,44 @@ Notes:
 - If `.env` exists in the current working directory, Fare Drive will load it.
 - `TUNNEL_API_TOKEN` is supported directly.
 - The sample `.env` in this repo already uses `TUNNEL_API_TOKEN`.
+- If no tunnel token is available, Fare Drive starts a quick tunnel with `cloudflared tunnel --url ...`.
+- Fare Drive watches the `cloudflared` log output and stores the public URL that Cloudflare returns.
+
+### Server `.env` Integration
+
+The server can read its key settings from a `.env` file in the current working directory. CLI flags still win, but any omitted server-side values can come from environment variables.
+
+Supported keys:
+
+- `FARE_DRIVE_SERVER_ROOT`
+- `FARE_DRIVE_SERVER_USERNAME`
+- `FARE_DRIVE_SERVER_PASSWORD`
+- `FARE_DRIVE_SERVER_STORAGE_LIMIT_GB`
+- `FARE_DRIVE_SERVER_HOST`
+- `FARE_DRIVE_SERVER_PORT`
+- `FARE_DRIVE_SERVER_PUBLIC_URL`
+- `FARE_DRIVE_SERVER_LOCAL_URL`
+- `FARE_DRIVE_CLOUDFLARED_BIN`
+- `FARE_DRIVE_TUNNEL_TOKEN_ENV`
+- `FARE_DRIVE_CLOUDFLARED_WAIT_SECONDS`
+- `FARE_DRIVE_ACCESS_TOKEN_EXPIRES_IN`
+- `TUNNEL_API_TOKEN`
+- `CLOUDFLARE_TOKEN`
+
+Example:
+
+```env
+FARE_DRIVE_SERVER_ROOT=/tmp/fare-drive-server
+FARE_DRIVE_SERVER_USERNAME=demo
+FARE_DRIVE_SERVER_PASSWORD=demo-pass
+FARE_DRIVE_SERVER_STORAGE_LIMIT_GB=5
+FARE_DRIVE_SERVER_HOST=127.0.0.1
+FARE_DRIVE_SERVER_PORT=8876
+FARE_DRIVE_SERVER_PUBLIC_URL=
+TUNNEL_API_TOKEN=your-cloudflare-tunnel-token
+```
+
+If `FARE_DRIVE_SERVER_LOCAL_URL` is omitted, Fare Drive generates it automatically from `FARE_DRIVE_SERVER_HOST` and `FARE_DRIVE_SERVER_PORT`.
 
 ## Client Commands
 
@@ -295,8 +362,7 @@ Share links are download-only and path-scoped. A share token can fetch only the 
 Run the integration suite from the local `fare-drive` environment:
 
 ```bash
-/home/hamim-mahmud/miniconda3/bin/conda run -n fare-drive \
-  python -m unittest -v tests.test_integration
+python -m unittest -v tests.test_integration
 ```
 
 The current suite verifies:
